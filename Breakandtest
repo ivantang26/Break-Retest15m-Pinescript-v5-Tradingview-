@@ -1,0 +1,131 @@
+//@version=5
+strategy("Break & Retest (Simple)", overlay=true, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.05)
+
+// ===== Inputs =====
+pivotLeft   = input.int(3, "Pivot Left", minval=1)
+pivotRight  = input.int(3, "Pivot Right", minval=1)
+retestTolPc = input.float(0.15, "Retest tolerance (%)", step=0.05)  // how close price must get to level
+rr          = input.float(2.0, "Take Profit R:R", step=0.25)
+useATRStop  = input.bool(false, "Use ATR stop instead of retest low/high?")
+atrLen      = input.int(14, "ATR Length", minval=1)
+atrMult     = input.float(1.5, "ATR Mult", step=0.25)
+
+// ===== Helpers =====
+tol(level) =>
+    level * (retestTolPc / 100.0)
+
+atr = ta.atr(atrLen)
+
+// ===== Pivots (swing points) =====
+ph = ta.pivothigh(high, pivotLeft, pivotRight)
+pl = ta.pivotlow(low, pivotLeft, pivotRight)
+
+var float lastSwingHigh = na
+var float lastSwingLow  = na
+
+if not na(ph)
+    lastSwingHigh := ph
+if not na(pl)
+    lastSwingLow := pl
+
+plot(lastSwingHigh, "Last Swing High", color=color.new(color.red, 0), style=plot.style_linebr)
+plot(lastSwingLow,  "Last Swing Low",  color=color.new(color.green, 0), style=plot.style_linebr)
+
+// ===== State machine =====
+var int   longState  = 0  // 0 idle, 1 broke out, 2 retest touched, 3 entered
+var int   shortState = 0
+
+var float longLevel  = na
+var float shortLevel = na
+
+var float longRetestLow  = na
+var float shortRetestHigh = na
+
+// ===== Breakout detection =====
+longBreak  = not na(lastSwingHigh) and ta.crossover(close, lastSwingHigh)
+shortBreak = not na(lastSwingLow)  and ta.crossunder(close, lastSwingLow)
+
+if longState == 0 and longBreak
+    longState := 1
+    longLevel := lastSwingHigh
+    longRetestLow := na
+
+if shortState == 0 and shortBreak
+    shortState := 1
+    shortLevel := lastSwingLow
+    shortRetestHigh := na
+
+// ===== Retest detection =====
+// For long: after breakout, we want price to come back near level (low touches level +/- tol)
+if longState == 1 and not na(longLevel)
+    touched = low <= (longLevel + tol(longLevel)) and low >= (longLevel - tol(longLevel))
+    if touched
+        longState := 2
+        longRetestLow := low
+
+// Track deepest retest low while in state 2
+if longState == 2
+    longRetestLow := na(longRetestLow) ? low : math.min(longRetestLow, low)
+
+// Confirm entry: close back above level after touching
+longConfirm = longState == 2 and close > longLevel
+
+if longConfirm and strategy.position_size == 0
+    // Stop / TP
+    stopPrice = useATRStop ? (close - atr * atrMult) : (longRetestLow - syminfo.mintick * 2)
+    risk      = close - stopPrice
+    takePrice = close + risk * rr
+
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Long Exit", "Long", stop=stopPrice, limit=takePrice)
+
+    longState := 3
+
+// Reset long state if invalidated (price dumps far below level before entry)
+if longState > 0 and not na(longLevel)
+    invalid = close < (longLevel - tol(longLevel) * 2.5) and strategy.position_size == 0
+    if invalid
+        longState := 0
+        longLevel := na
+        longRetestLow := na
+
+// For short: after breakdown, retest = high touches level +/- tol
+if shortState == 1 and not na(shortLevel)
+    touchedS = high <= (shortLevel + tol(shortLevel)) and high >= (shortLevel - tol(shortLevel))
+    if touchedS
+        shortState := 2
+        shortRetestHigh := high
+
+if shortState == 2
+    shortRetestHigh := na(shortRetestHigh) ? high : math.max(shortRetestHigh, high)
+
+shortConfirm = shortState == 2 and close < shortLevel
+
+if shortConfirm and strategy.position_size == 0
+    stopPriceS = useATRStop ? (close + atr * atrMult) : (shortRetestHigh + syminfo.mintick * 2)
+    riskS      = stopPriceS - close
+    takePriceS = close - riskS * rr
+
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Short Exit", "Short", stop=stopPriceS, limit=takePriceS)
+
+    shortState := 3
+
+if shortState > 0 and not na(shortLevel)
+    invalidS = close > (shortLevel + tol(shortLevel) * 2.5) and strategy.position_size == 0
+    if invalidS
+        shortState := 0
+        shortLevel := na
+        shortRetestHigh := na
+
+// Reset states after position closes
+if strategy.position_size == 0
+    // If we had entered and exited, reset after a small cooldown logic (simple reset here)
+    if longState == 3
+        longState := 0
+        longLevel := na
+        longRetestLow := na
+    if shortState == 3
+        shortState := 0
+        shortLevel := na
+        shortRetestHigh := na
